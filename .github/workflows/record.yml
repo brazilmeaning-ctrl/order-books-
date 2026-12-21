@@ -1,0 +1,24 @@
+name: record-orderbook
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take snapshot
+        run: python snapshot.py
+      - name: Save data back to the repository
+        run: |
+          git config user.name "recorder"
+          git config user.email "recorder@users.noreply.github.com"
+          git add orderbook_log.csv
+          git commit -m "snapshot" || exit 0
+          git push
