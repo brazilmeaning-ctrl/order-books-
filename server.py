@@ -7,6 +7,7 @@ and gives them to the web page over a simple address:
 
     /health                        is the server alive
     /snaps?since=UNIX&every=SEC    snapshots newer than "since", thinned to one per "every" seconds
+    /trades?since=UNIX             traded volume per second per price (buy and sell), saved on disk
 
 Install once:   pip install aiohttp
 Run:            python3 server.py
@@ -25,7 +26,13 @@ STEP = 10                    # price bucket in dollars
 RANGE_PCT = 0.007            # keep prices within 0.7 percent of the market
 SNAP_EVERY = 1.0             # one snapshot per second
 KEEP_SECONDS = 2 * 86400     # keep two days
-DATA_FILE = os.environ.get("DATA_FILE", "snaps.jsonl")
+DATA_DIR = os.environ.get("DATA_DIR", ".")          # put a Railway Volume path here to keep data after restarts
+DATA_FILE = os.environ.get("DATA_FILE", os.path.join(DATA_DIR, "snaps.jsonl"))
+TRADES_FILE = os.environ.get("TRADES_FILE", os.path.join(DATA_DIR, "trades.jsonl"))
+TRADE_BUCKET = float(os.environ.get("TRADE_BUCKET", "0.1"))   # price bucket for traded volume
+TRADE_KEEP = 2 * 86400
+TRADE_WS = "wss://data-stream.binance.vision/ws/%s@aggTrade" % SYMBOL.lower()
+MAX_TRADE_OUT = 90000
 PORT = int(os.environ.get("PORT", "8080"))
 WS_URL = "wss://data-stream.binance.vision/ws/%s@depth@1000ms" % SYMBOL.lower()
 REST_URL = "https://data-api.binance.vision/api/v3/depth?symbol=%s&limit=5000" % SYMBOL
@@ -35,6 +42,9 @@ snaps = deque()              # (time, json text), oldest first
 book = {"bids": {}, "asks": {}, "last_u": 0, "synced": False, "buf": [], "loading": False}
 status = {"ws": False, "error": "", "started": time.time()}
 out_file = None
+tr_file = None
+tr_recs = deque()            # (second, json text)
+tr_cur = {"sec": 0, "m": {}}
 
 
 def log(msg):
@@ -64,6 +74,89 @@ def load_file():
             f.write(line + "\n")
     out_file = open(DATA_FILE, "a", encoding="utf-8")
     log("loaded %d old snapshots" % len(kept))
+
+
+def load_trades():
+    global tr_file
+    cutoff = time.time() - TRADE_KEEP
+    kept = []
+    if os.path.exists(TRADES_FILE):
+        with open(TRADES_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    t = json.loads(line)["t"]
+                except Exception:
+                    continue
+                if t >= cutoff:
+                    kept.append((t, line))
+    for item in kept:
+        tr_recs.append(item)
+    with open(TRADES_FILE, "w", encoding="utf-8") as f:
+        for _, line in kept:
+            f.write(line + "\n")
+    tr_file = open(TRADES_FILE, "a", encoding="utf-8")
+    log("loaded %d old trade seconds" % len(kept))
+
+
+def flush_trades(sec):
+    m = tr_cur["m"]
+    if not m or tr_file is None:
+        tr_cur["m"] = {}
+        return
+    items = [[round(k * TRADE_BUCKET, 2), round(v[0], 5), round(v[1], 5)] for k, v in sorted(m.items())]
+    text = json.dumps({"t": sec, "x": items}, separators=(",", ":"))
+    tr_recs.append((sec, text))
+    tr_file.write(text + "\n")
+    tr_file.flush()
+    tr_cur["m"] = {}
+    cutoff = sec - TRADE_KEEP
+    while tr_recs and tr_recs[0][0] < cutoff:
+        tr_recs.popleft()
+
+
+def add_trade(d):
+    sec = int(d["T"] // 1000)
+    if tr_cur["sec"] and sec > tr_cur["sec"]:
+        flush_trades(tr_cur["sec"])
+    if sec >= tr_cur["sec"]:
+        tr_cur["sec"] = sec
+    k = int(round(float(d["p"]) / TRADE_BUCKET))
+    v = tr_cur["m"].get(k)
+    if v is None:
+        v = [0.0, 0.0]
+        tr_cur["m"][k] = v
+    q = float(d["q"])
+    if d["m"]:
+        v[1] += q        # buyer is the maker -> a sell hit the book
+    else:
+        v[0] += q
+
+
+async def trade_loop():
+    while True:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.ws_connect(TRADE_WS, heartbeat=20) as ws:
+                    log("trade stream connected")
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        d = json.loads(msg.data)
+                        if "T" in d and "p" in d:
+                            add_trade(d)
+        except Exception as e:
+            log("trade stream error: %s" % e)
+        await asyncio.sleep(5)
+
+
+async def trade_flush_loop():
+    while True:
+        await asyncio.sleep(2)
+        if tr_cur["sec"] and tr_cur["m"] and int(time.time()) - tr_cur["sec"] >= 2:
+            flush_trades(tr_cur["sec"])
 
 
 def apply_diff(d):
@@ -213,6 +306,8 @@ async def h_health(request):
         "synced": book["synced"],
         "stream": status["ws"],
         "snapshots": len(snaps),
+        "trade_seconds": len(tr_recs),
+        "disk": os.path.abspath(DATA_DIR),
         "last": snaps[-1][0] if snaps else None,
         "error": status["error"],
         "uptime_seconds": int(time.time() - status["started"]),
@@ -244,9 +339,31 @@ async def h_snaps(request):
     return resp
 
 
+async def h_trades(request):
+    try:
+        since = float(request.query.get("since", "0"))
+    except ValueError:
+        return web.json_response({"error": "bad query"}, status=400)
+    fresh = []
+    for t, text in reversed(tr_recs):
+        if t <= since:
+            break
+        fresh.append(text)
+        if len(fresh) >= MAX_TRADE_OUT:
+            break
+    fresh.reverse()
+    body = '{"symbol":"%s","bucket":%s,"secs":[%s]}' % (SYMBOL, TRADE_BUCKET, ",".join(fresh))
+    resp = web.Response(text=body, content_type="application/json")
+    resp.enable_compression()
+    return resp
+
+
 async def on_start(app):
+    os.makedirs(DATA_DIR, exist_ok=True)
     load_file()
-    app["tasks"] = [asyncio.create_task(book_loop()), asyncio.create_task(snapshot_loop())]
+    load_trades()
+    app["tasks"] = [asyncio.create_task(book_loop()), asyncio.create_task(snapshot_loop()),
+                    asyncio.create_task(trade_loop()), asyncio.create_task(trade_flush_loop())]
 
 
 async def on_stop(app):
@@ -258,6 +375,7 @@ def make_app():
     app = web.Application(middlewares=[cors])
     app.router.add_get("/health", h_health)
     app.router.add_get("/snaps", h_snaps)
+    app.router.add_get("/trades", h_trades)
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)
     return app
