@@ -23,7 +23,10 @@ from aiohttp import web
 
 SYMBOL = os.environ.get("SYMBOL", "BTCUSDT").upper()
 STEP = 10                    # price bucket in dollars
-RANGE_PCT = 0.007            # keep prices within 0.7 percent of the market
+RANGE_PCT = 0.007            # keep prices within 0.7 percent of the market (fine buckets)
+FAR_PCT = float(os.environ.get("FAR_PCT", "0.03"))   # farther levels, up to 3 percent, in coarse buckets
+FAR_STEP = 50                # coarse bucket size in dollars
+FAR_EVERY = 10               # save the far levels once every 10 seconds (they change slowly)
 SNAP_EVERY = 1.0             # one snapshot per second
 KEEP_SECONDS = 2 * 86400     # keep two days
 DATA_DIR = os.environ.get("DATA_DIR") or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or "."          # put a Railway Volume path here to keep data after restarts
@@ -254,6 +257,7 @@ async def book_loop():
 
 
 async def snapshot_loop():
+    snapshot_loop.last_far = 0
     while True:
         await asyncio.sleep(SNAP_EVERY)
         if not book["synced"] or not book["bids"] or not book["asks"]:
@@ -275,11 +279,28 @@ async def snapshot_loop():
             k = int(v // STEP * STEP)
             a[k] = a.get(k, 0) + q
         t = round(time.time(), 1)
-        text = json.dumps({
+        rec = {
             "t": t,
             "b": [[k, round(q, 3)] for k, q in sorted(b.items())],
             "a": [[k, round(q, 3)] for k, q in sorted(a.items())],
-        }, separators=(",", ":"))
+        }
+        if int(t) % FAR_EVERY == 0 and t - snapshot_loop.last_far >= FAR_EVERY - 1:
+            snapshot_loop.last_far = t
+            flo, fhi = best * (1 - FAR_PCT), best * (1 + FAR_PCT)
+            fb, fa = {}, {}
+            for p, q in book["bids"].items():
+                v = float(p)
+                if flo <= v < lo:
+                    k = int(v // FAR_STEP * FAR_STEP)
+                    fb[k] = fb.get(k, 0) + q
+            for p, q in book["asks"].items():
+                v = float(p)
+                if hi < v <= fhi:
+                    k = int(v // FAR_STEP * FAR_STEP)
+                    fa[k] = fa.get(k, 0) + q
+            rec["fb"] = [[k, round(q, 2)] for k, q in sorted(fb.items())]
+            rec["fa"] = [[k, round(q, 2)] for k, q in sorted(fa.items())]
+        text = json.dumps(rec, separators=(",", ":"))
         snaps.append((t, text))
         out_file.write(text + "\n")
         out_file.flush()
